@@ -772,19 +772,69 @@ function initFirebase() { if (!_fbApp) _fbApp = firebase.initializeApp(FB); retu
 const CLD_CLOUD  = "dcal25pva";
 const CLD_PRESET = "promotoria_dobro";
 
-async function uploadCloudinary(b64, pasta, nome) {
-  if (!b64) return null;
+/* Reduz a foto ANTES de subir. A câmera do celular entrega ~3000px e alguns MB; numa
+   loja com sinal fraco isso é o que fazia o upload não terminar e a visita subir sem foto.
+   1600px no lado maior é mais do que suficiente para conferir gôndola, e sai ~10x menor.
+   Qualquer falha aqui devolve a original: comprimir nunca pode impedir o envio. */
+async function comprimirFoto(b64, maxLado, qualidade) {
+  maxLado = maxLado || 1600; qualidade = qualidade || 0.72;
   try {
-    const blob = await fetch(b64).then(r => r.blob());
-    const fd = new FormData();
-    fd.append("file", blob, nome+".jpg");
-    fd.append("upload_preset", CLD_PRESET);
-    fd.append("folder", "promotoria/"+pasta);
-    fd.append("public_id", nome+"_"+Date.now());
-    const res  = await fetch(`https://api.cloudinary.com/v1_1/${CLD_CLOUD}/image/upload`, {method:"POST",body:fd});
-    const data = await res.json();
-    return data.secure_url || null;
-  } catch(e) { console.error("CLD:", e); return null; }
+    let larg, alt, fonte;
+    if (typeof createImageBitmap === "function") {
+      const blob = await fetch(b64).then(r => r.blob());
+      // imageOrientation: sem isso a foto tirada em pé pode subir deitada
+      try { fonte = await createImageBitmap(blob, { imageOrientation: "from-image" }); }
+      catch(e) { fonte = await createImageBitmap(blob); }
+      larg = fonte.width; alt = fonte.height;
+    } else {
+      fonte = await new Promise((ok, erro) => { const im = new Image(); im.onload = () => ok(im); im.onerror = erro; im.src = b64; });
+      larg = fonte.naturalWidth || fonte.width; alt = fonte.naturalHeight || fonte.height;
+    }
+    if (!larg || !alt) return b64;
+    const esc = Math.min(1, maxLado / Math.max(larg, alt));
+    const w = Math.max(1, Math.round(larg*esc)), h = Math.max(1, Math.round(alt*esc));
+    const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+    cv.getContext("2d").drawImage(fonte, 0, 0, w, h);
+    if (fonte.close) fonte.close();
+    const saida = cv.toDataURL("image/jpeg", qualidade);
+    return (saida && saida.length > 1000 && saida.length < b64.length) ? saida : b64;
+  } catch(e) {
+    console.warn("Compressão da foto falhou, subindo a original:", e);
+    return b64;
+  }
+}
+
+/* Upload com TIMEOUT e repetição. Antes: um fetch sem timeout podia ficar pendurado para
+   sempre com sinal ruim, a foto nunca ganhava URL e o promotor acabava enviando a visita
+   sem ela. Agora cada tentativa tem prazo e há 3 tentativas com espera crescente. */
+async function uploadCloudinary(b64, pasta, nome, maxTentativas) {
+  if (!b64) return null;
+  const max = maxTentativas || 3;
+  for (let i = 1; i <= max; i++) {
+    let timer = null;
+    try {
+      const blob = await fetch(b64).then(r => r.blob());
+      const fd = new FormData();
+      fd.append("file", blob, nome+".jpg");
+      fd.append("upload_preset", CLD_PRESET);
+      fd.append("folder", "promotoria/"+pasta);
+      fd.append("public_id", nome+"_"+Date.now());
+      const ctrl = (typeof AbortController === "function") ? new AbortController() : null;
+      if (ctrl) timer = setTimeout(() => ctrl.abort(), 60000);
+      const res = await fetch(`https://api.cloudinary.com/v1_1/${CLD_CLOUD}/image/upload`,
+        Object.assign({ method:"POST", body:fd }, ctrl ? { signal: ctrl.signal } : {}));
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      if (data && data.secure_url) return data.secure_url;
+      throw new Error((data && data.error && data.error.message) || "resposta sem secure_url");
+    } catch(e) {
+      if (timer) clearTimeout(timer);
+      console.warn(`CLD tentativa ${i}/${max}:`, e && e.message ? e.message : e);
+      if (i < max) await new Promise(r => setTimeout(r, 1500*i));
+    }
+  }
+  return null;
 }
 
 /* ─── CATÁLOGO ─── */
@@ -1549,10 +1599,26 @@ function processarFoto(file, tipo) {
     // Com a referência, a URL sempre vai para a foto certa; se ela foi removida, o objeto
     // está fora do array e a atribuição é inócua.
     const foto = {b64, url:null};
-    if (tipo==="antes")  { S.fotosAntes.push(foto);  renderFotoGrid("fotos-antes-grid",  S.fotosAntes,  "antes");  atualizarBtnFoto("antes");  uploadCloudinary(b64,pasta,nome).then(u=>{foto.url=u;  atualizarStatusUpload("upload-antes-status",  S.fotosAntes);}); }
-    if (tipo==="depois") { S.fotosDepois.push(foto); renderFotoGrid("fotos-depois-grid", S.fotosDepois, "depois"); atualizarBtnFoto("depois"); uploadCloudinary(b64,pasta,nome).then(u=>{foto.url=u; atualizarStatusUpload("upload-depois-status", S.fotosDepois);}); }
-    if (tipo==="mpdv")   { S.fotosMpdv.push(foto);   renderFotoGrid("fotos-mpdv-grid",   S.fotosMpdv,   "mpdv");   atualizarBtnFoto("mpdv");   uploadCloudinary(b64,pasta,nome).then(u=>{foto.url=u;   atualizarStatusUpload("upload-mpdv-status",   S.fotosMpdv);}); }
-    if (tipo==="validade") { S.fotosValidade.push(foto); renderFotoGrid("fotos-validade-grid", S.fotosValidade, "validade"); atualizarBtnFoto("validade"); uploadCloudinary(b64,pasta,nome).then(u=>{foto.url=u; atualizarStatusUpload("upload-validade-status", S.fotosValidade);}); }
+    const destinos = {
+      antes:    { arr:S.fotosAntes,    grid:"fotos-antes-grid",    status:"upload-antes-status" },
+      depois:   { arr:S.fotosDepois,   grid:"fotos-depois-grid",   status:"upload-depois-status" },
+      mpdv:     { arr:S.fotosMpdv,     grid:"fotos-mpdv-grid",     status:"upload-mpdv-status" },
+      validade: { arr:S.fotosValidade, grid:"fotos-validade-grid", status:"upload-validade-status" }
+    };
+    const d = destinos[tipo];
+    if (!d) return;
+    d.arr.push(foto);
+    renderFotoGrid(d.grid, d.arr, tipo);
+    atualizarBtnFoto(tipo);
+    // Comprime e guarda a versão reduzida no próprio objeto: as retentativas do envio
+    // passam a reenviar a foto pequena, não a original de vários MB.
+    comprimirFoto(b64).then(bMenor => {
+      foto.b64 = bMenor;
+      return uploadCloudinary(bMenor, pasta, nome);
+    }).then(u => {
+      foto.url = u;
+      atualizarStatusUpload(d.status, d.arr);
+    });
   };
   r.readAsDataURL(file);
 }
@@ -1670,7 +1736,12 @@ window.adicionarFotoProduto = function(pi, inp) {
     const foto = {b64, url:null};
     prod.fotos.push(foto);
     renderFotosProduto(pi);
-    uploadCloudinary(b64, pasta, nome).then(u => {
+    comprimirFoto(b64).then(bMenor => {
+      foto.b64 = bMenor;
+      const idx0 = S.produtos.indexOf(prod);
+      if (idx0 >= 0) renderFotosProduto(idx0);
+      return uploadCloudinary(bMenor, pasta, nome);
+    }).then(u => {
       foto.url = u;
       const idxAtual = S.produtos.indexOf(prod); // posição atual do produto (pode ter mudado)
       if (idxAtual >= 0) renderFotosProduto(idxAtual);
@@ -2108,7 +2179,19 @@ window.enviar = async ()=>{
   txt.textContent="Salvando fotos…";
   const falhas = await aguardarUploads();
   if (falhas > 0) {
-    const seguir = confirm(`${falhas} foto(s) ainda não subiram para a nuvem (possível falha de internet). Se continuar, essas fotos podem não ser salvas.\n\nToque em Cancelar para tentar de novo com melhor sinal, ou OK para enviar mesmo assim.`);
+    // Dizer QUAIS fotos e que a perda é definitiva: antes só aparecia um número, e
+    // "enviar mesmo assim" apagava as fotos sem que ninguém percebesse.
+    const detalhe = [];
+    const conta = (arr, rot) => { const n = (arr||[]).filter(f => f && f.b64 && !f.url).length; if (n) detalhe.push(`${n} de ${rot}`); };
+    conta(S.fotosAntes, "antes"); conta(S.fotosDepois, "depois");
+    conta(S.fotosMpdv, "MPdV"); conta(S.fotosValidade, "validade");
+    let nProd = 0; S.produtos.forEach(p => nProd += (p.fotos||[]).filter(f => f && f.b64 && !f.url).length);
+    if (nProd) detalhe.push(`${nProd} de produto`);
+    const seguir = confirm(
+      `⚠️ ${falhas} foto(s) não subiram: ${detalhe.join(", ")}.\n\n` +
+      `Se enviar agora, a visita vai SEM essas fotos e elas se perdem — não dá para recuperar depois.\n\n` +
+      `Cancelar = fica tudo aqui; procure um lugar com sinal melhor e toque em Enviar de novo.\n` +
+      `OK = enviar assim mesmo, sem as fotos.`);
     if (!seguir) { btn.disabled=false; txt.textContent="Enviar registro"; spin.style.display="none"; return; }
   }
   txt.textContent="Enviando…";
