@@ -982,7 +982,9 @@ tbody tr:hover td { background: rgba(255,255,255,.02); }
             📤 Importar rota (Excel)
             <input type="file" id="rota-input" accept=".xlsx,.xls" style="display:none;" onchange="importarRotaExcel(this)">
           </label>
-          <span style="font-size:11px;color:var(--muted);">Colunas: Loja · Endereço · Frequência · mês · promotor</span>
+          <button onclick="exportarRotaAtual()" title="Baixa a rota do mês já na planilha de importação: edite e suba de volta" style="background:var(--card2);border:1px solid var(--border);color:var(--text);border-radius:9px;padding:10px 16px;font-size:13px;font-weight:700;cursor:pointer;font-family:var(--font);">⬇️ Exportar rota atual</button>
+          <button onclick="exportarModeloRota()" title="Planilha vazia com os cabeçalhos certos e uma linha de exemplo" style="background:var(--card2);border:1px solid var(--border);color:var(--text);border-radius:9px;padding:10px 16px;font-size:13px;font-weight:700;cursor:pointer;font-family:var(--font);">📄 Exportar modelo</button>
+          <span style="font-size:11px;color:var(--muted);">Colunas: <strong>Data</strong> · Loja · Endereço · Frequência · mês · promotor</span>
         </div>
         <div id="rota-import-status" style="display:none;margin-top:14px;"></div>
       </div>
@@ -4080,6 +4082,102 @@ async function carregarSnapshotRota(mes) {
   Object.keys(d).forEach(k => { if (k !== "meta" && d[k] && d[k].promotores) lojas[k] = d[k]; });
   return { lojas, meta: {} };
 }
+
+/* ─── EXPORTAR A ROTA NO FORMATO DA IMPORTAÇÃO ───
+   Fecha o ciclo: baixa a rota como planilha, edita, sobe de volta no "Importar rota".
+   As colunas são exatamente as que o importador exige, inclusive Data. */
+const COLS_ROTA = ["Data","Loja","Endereço","Frequência","mês","promotor"];
+
+window.exportarModeloRota = function() {
+  const mes = ROTA_MES_EXIBIDO || mesRefAtual();
+  const lim = limitesDoMes(mes);
+  // Uma linha de exemplo com data real do mês, para não restar dúvida de formato
+  const exemplo = {
+    "Data": lim ? lim.ini.split("-").reverse().join("/") : "01/01/2026",
+    "Loja": "Oba",
+    "Endereço": "Av. Conselheiro Rodrigues Alves, 925",
+    "Frequência": "Semanal",
+    "mês": mes,
+    "promotor": "Nome do promotor"
+  };
+  const ws = XLSX.utils.json_to_sheet([exemplo], { header: COLS_ROTA });
+  ws["!cols"] = [{wch:12},{wch:28},{wch:48},{wch:14},{wch:10},{wch:20}];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Rota");
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([
+    { Campo:"Uma linha por VISITA", Como:"A mesma loja aparece uma vez para cada dia em que será visitada no mês." },
+    { Campo:"Data", Como:"Dia da visita. 03/10/2026 ou 2026-10-03. É o que define as semanas e as visitas programadas por período." },
+    { Campo:"Loja e Endereço", Como:"Como estão no Cadastro de Lojas. O casamento usa nome + rua + número." },
+    { Campo:"Frequência", Como:"Semanal, Quinzenal ou Mensal. A mesma loja não pode ter frequências diferentes no arquivo." },
+    { Campo:"mês", Como:"AAAA-MM. Serve de conferência; o mês de verdade sai da coluna Data." },
+    { Campo:"promotor", Como:"Nome exato do promotor. Ao aplicar, a rota de cada promotor do arquivo é substituída por inteiro." },
+    { Campo:"Apagar a linha de exemplo", Como:"A aba Rota vem com uma linha só de modelo — apague antes de subir." }
+  ]), "Como preencher");
+  baixarWb(wb, "Modelo_Rota_" + mes);
+};
+
+window.exportarRotaAtual = async function() {
+  const mes = ROTA_MES_EXIBIDO || mesRefAtual();
+  let rota = null;
+  try { rota = await carregarSnapshotRota(mes); }
+  catch(e) { console.error(e); alert("Não foi possível ler a rota de " + mes + ": " + e.message); return; }
+
+  const linhas = [];
+  let semData = 0;
+  if (rota && rota.lojas) {
+    Object.entries(rota.lojas).forEach(([lojaId, r]) => {
+      if (!(r.promotores||[]).length) return;
+      const l = LOJAS_DB.find(x => x.id === lojaId);
+      const nome = l ? l.nome : (r.nome || "");
+      const ende = l ? (l.ende||"") : (r.ende || "");
+      const freq = r.freqAtr || (l ? (l.freq||"") : "");
+      (r.promotores||[]).forEach(prom => {
+        const dias = (r.dias||[]).slice().sort();
+        if (dias.length) {
+          dias.forEach(d => linhas.push({
+            "Data": d.split("-").reverse().join("/"), "Loja": nome, "Endereço": ende,
+            "Frequência": freq, "mês": mes, "promotor": prom
+          }));
+        } else {
+          // Rota antiga, sem datas: sai uma linha por visita prevista, com a Data em branco
+          const n = r.planejadas || visitasNecessariasMes(freq) || 1;
+          for (let i = 0; i < n; i++) {
+            linhas.push({ "Data":"", "Loja":nome, "Endereço":ende, "Frequência":freq, "mês":mes, "promotor":prom });
+            semData++;
+          }
+        }
+      });
+    });
+  }
+
+  // Sem rota gravada: cai para a alocação em vigor, que é o que existe de mais próximo
+  let origem = "rota de " + mes;
+  if (!linhas.length) {
+    origem = "alocação em vigor (não há rota gravada para " + mes + ")";
+    LOJAS_DB.forEach(l => {
+      const prom = (l.promotores||[]);
+      if (!prom.length) return;
+      const freq = freqAlocada(l);
+      const n = visitasNecessariasMes(freq) || 1;
+      prom.forEach(p => { for (let i=0;i<n;i++) { linhas.push({ "Data":"", "Loja":l.nome, "Endereço":l.ende||"", "Frequência":freq, "mês":mes, "promotor":p }); semData++; } });
+    });
+  }
+
+  if (!linhas.length) { alert("Não há rota nem alocação para exportar em " + mes + "."); return; }
+
+  linhas.sort((a,b) => (a.Data||"zz").localeCompare(b.Data||"zz") || a.promotor.localeCompare(b.promotor,"pt-BR") || a.Loja.localeCompare(b.Loja,"pt-BR"));
+  const ws = XLSX.utils.json_to_sheet(linhas, { header: COLS_ROTA });
+  ws["!cols"] = [{wch:12},{wch:28},{wch:48},{wch:14},{wch:10},{wch:20}];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Rota");
+  baixarWb(wb, "Rota_" + mes);
+
+  if (semData) {
+    alert(`Exportado a partir da ${origem}: ${linhas.length} linha(s).\n\n`
+      + `⚠️ ${semData} linha(s) saíram com a coluna Data em branco porque essa rota foi gravada antes de a data existir.\n\n`
+      + `Preencha a Data de cada linha antes de importar — sem ela o arquivo é recusado.`);
+  }
+};
 
 // Semanas de segunda a sábado (o promotor não trabalha domingo). semana1 é a segunda do
 // primeiro bloco da planilha; os blocos seguintes andam de sete em sete dias.
